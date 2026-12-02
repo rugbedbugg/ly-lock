@@ -1,10 +1,10 @@
 """The lock client: one surface per monitor, keyboard input, PAM."""
 
-import argparse
 import os
 import pwd
 import random
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -28,14 +28,15 @@ import pam
 
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
 gi.require_version("Gtk4SessionLock", "1.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Gsk", "4.0")
-from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Gtk4SessionLock  # noqa: E402
+from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Gtk4LayerShell, Gtk4SessionLock  # noqa: E402
 
 from . import __version__, animations, greetd  # noqa: E402
 from .buffer import Buffer, str_width  # noqa: E402
-from .config import DEFAULT_CONFIG_PATH, expand_lang_refs, load_config, load_lang  # noqa: E402
+from .config import expand_lang_refs, load_config, load_lang  # noqa: E402
 from .console import ColorModel, Font, find_font, read_palette  # noqa: E402
 from .render import Renderer  # noqa: E402
 
@@ -171,9 +172,10 @@ def _setup_canvas(widget, view):
     widget.view = view
     widget.set_hexpand(True)
     widget.set_vexpand(True)
-    widget.set_focusable(True)
-    # A tty has no mouse pointer.
-    widget.set_cursor(Gdk.Cursor.new_from_name("none", None))
+    if not view.app.wallpaper:
+        widget.set_focusable(True)
+        # A tty has no mouse pointer.
+        widget.set_cursor(Gdk.Cursor.new_from_name("none", None))
 
 
 class Canvas(Gtk.Widget):
@@ -187,6 +189,7 @@ class Canvas(Gtk.Widget):
         self.view.resize(width, height)
 
     def do_snapshot(self, snapshot):
+        self.view.awaiting_draw = False
         texture = self.view.texture
         if texture is None:
             return
@@ -227,6 +230,7 @@ class GLCanvas(Gtk.GLArea):
             self.view.gl.unrealize()
 
     def on_render(self, _area, _context):
+        self.view.awaiting_draw = False
         gl = self.view.gl
         if gl is not None:
             pw, ph = self.view.pixel_size
@@ -254,6 +258,7 @@ class View:
         self.shown_cursor = None
         self.texture = None
         self.pixels = None
+        self.awaiting_draw = False
         # Milliseconds per monitor refresh.
         self.period = 1000 / 60
         if app.use_gl:
@@ -272,10 +277,12 @@ class View:
         self.renderer = Renderer(self.font, self.app.palette, self.app.center)
         self.area = Canvas(self)
         self.size = (0, 0)
+        self.awaiting_draw = False
         root = old.get_root()
         if root is not None:
             root.set_child(self.area)
-            self.area.grab_focus()
+            if not self.app.wallpaper:
+                self.area.grab_focus()
         return GLib.SOURCE_REMOVE
 
     def resize(self, width, height):
@@ -317,6 +324,8 @@ class View:
         self.buf.clear()
         if self.anim is not None:
             self.anim.paint(buf=self.buf)
+        if self.app.bare:
+            return None
         return self.ui.draw(self.buf)
 
     def cascade_step(self):
@@ -366,6 +375,8 @@ class View:
         self.shown_cursor = cursor
         if self.gl is not None:
             if self.gl.update(self.buf, cursor):
+                if self.app.wallpaper and self.area.get_mapped():
+                    self.awaiting_draw = True
                 self.area.queue_render()
                 return True
             return False
@@ -375,19 +386,26 @@ class View:
             self.texture = Gdk.MemoryTexture.new(
                 pw, ph, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, data, pw * 4
             )
+            if self.app.wallpaper and self.area.get_mapped():
+                self.awaiting_draw = True
             self.area.queue_draw()
             return True
         return False
 
 
 class App:
-    def __init__(self, args):
+    def __init__(self, args, config=None, warnings=()):
         self.args = args
-        config, warnings = load_config(args.config)
+        if config is None:
+            config, warnings = load_config(args.config)
+            if getattr(args, "animation", None):
+                config.values["animation"] = args.animation
         for w in warnings:
             log(w)
+        self.wallpaper = bool(getattr(args, "wallpaper", False))
+        self.bare = bool(getattr(args, "bare", False) or self.wallpaper)
         self.state = State(config, load_lang(config), args.preview, args.user, args.session_desktop)
-        self.colors = ColorModel(config.full_color)
+        self.colors = ColorModel(config.full_color, config.true_color)
         self.font = Font(find_font())
         self.palette = read_palette()
         self.center = args.align != "topleft"
@@ -397,6 +415,7 @@ class App:
             # handoff every frame. The GL renderer avoids it.
             os.environ.setdefault("GSK_RENDERER", "gl")
         self.views = []
+        self.monitor_windows = {}
         self.cursor_on = True
         self.last_blink = time.monotonic()
         self.last_second = 0
@@ -410,6 +429,7 @@ class App:
         self.gtk = Gtk.Application(application_id=None)
         self.gtk.connect("activate", self.on_activate)
         self.lock = None
+        self.quitting = False
         self.status = 0
 
     def build_keys(self):
@@ -441,6 +461,9 @@ class App:
 
     def on_activate(self, _gtk):
         self.gtk.hold()
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal)
+        if self.wallpaper or self.args.preview:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal)
         if self.args.greeter:
             window = Gtk.Window(application=self.gtk, title="ly-lock greeter")
             self.add_view(window)
@@ -452,6 +475,19 @@ class App:
             self.add_view(window)
             window.connect("close-request", lambda _w: self.quit(0) or False)
             window.present()
+        elif self.wallpaper:
+            if not Gtk4LayerShell.is_supported():
+                log("the compositor does not support wlr-layer-shell")
+                self.quit(1)
+                return
+            display = Gdk.Display.get_default()
+            if display is None:
+                log("no Wayland display available")
+                self.quit(1)
+                return
+            monitors = display.get_monitors()
+            monitors.connect("items-changed", lambda *_: self.sync_wallpaper_monitors())
+            self.sync_wallpaper_monitors()
         else:
             if not Gtk4SessionLock.is_supported():
                 log("the compositor does not support ext-session-lock-v1")
@@ -464,6 +500,44 @@ class App:
             self.lock.lock()
         self.schedule()
 
+    def _on_signal(self):
+        self.quit(0)
+        return GLib.SOURCE_REMOVE
+
+    def sync_wallpaper_monitors(self):
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        model = display.get_monitors()
+        monitors = [model.get_item(i) for i in range(model.get_n_items())]
+        active = set(monitors)
+        for mon in list(self.monitor_windows):
+            if mon not in active:
+                self.monitor_windows.pop(mon).destroy()
+        for mon in monitors:
+            if mon in self.monitor_windows:
+                continue
+            window = Gtk.Window(application=self.gtk)
+            Gtk4LayerShell.init_for_window(window)
+            Gtk4LayerShell.set_namespace(window, "wallpaper")
+            Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.BACKGROUND)
+            Gtk4LayerShell.set_exclusive_zone(window, -1)
+            Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.NONE)
+            for edge in (
+                Gtk4LayerShell.Edge.LEFT,
+                Gtk4LayerShell.Edge.RIGHT,
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.BOTTOM,
+            ):
+                Gtk4LayerShell.set_anchor(window, edge, True)
+            Gtk4LayerShell.set_monitor(window, mon)
+            view = self.add_view(window, interactive=False)
+            rate = mon.get_refresh_rate()
+            if rate > 0:
+                view.period = 1_000_000 / rate
+            self.monitor_windows[mon] = window
+            window.present()
+
     def on_monitor(self, _lock, monitor):
         window = Gtk.Window(application=self.gtk)
         view = self.add_view(window)
@@ -474,19 +548,26 @@ class App:
         self.lock.assign_window_to_monitor(window, monitor)
         window.present()
 
-    def add_view(self, window):
+    def add_view(self, window, interactive=True):
         view = View(self, random.getrandbits(64))
         self.views.append(view)
         window.set_child(view.area)
-        keys = Gtk.EventControllerKey()
-        keys.connect("key-pressed", self.on_key)
-        window.add_controller(keys)
+        if interactive:
+            keys = Gtk.EventControllerKey()
+            keys.connect("key-pressed", self.on_key)
+            window.add_controller(keys)
+            view.area.grab_focus()
         window.connect("destroy", lambda _w: view in self.views and self.views.remove(view))
-        view.area.grab_focus()
         return view
 
     def quit(self, status):
+        if self.quitting:
+            return
+        self.quitting = True
         self.status = status
+        for w in list(self.monitor_windows.values()):
+            w.destroy()
+        self.monitor_windows.clear()
         self.gtk.release()
         self.gtk.quit()
 
@@ -500,14 +581,20 @@ class App:
         if self.cascading:
             delay = CASCADE_STEP_MS
         elif self.state.animating:
-            # Wake at most once per monitor refresh. frame() catches up on
-            # the ly frames in between.
-            period = min(v.period for v in self.views) if self.views else 1000 / 60
-            delay = max(self.state.config.animation_frame_delay, period)
-            spent = (time.monotonic() - self.last_tick) * 1000
-            delay = max(1, round(delay - spent))
+            active = [v for v in self.views if not (self.wallpaper and v.awaiting_draw)]
+            if self.wallpaper and not active:
+                delay = 100
+            else:
+                # Wake at most once per monitor refresh. frame() catches up on
+                # the ly frames in between.
+                period = min(v.period for v in active) if active else 1000 / 60
+                delays = [v.anim.frame_delay for v in active if v.anim is not None and v.anim.animate]
+                base = min(delays) if delays else self.state.config.animation_frame_delay
+                delay = max(base, period)
+                spent = (time.monotonic() - self.last_tick) * 1000
+                delay = max(1, round(delay - spent))
         else:
-            delay = 50
+            delay = 100 if self.wallpaper else 50
         GLib.timeout_add(delay, self.on_tick)
 
     def on_tick(self):
@@ -522,15 +609,26 @@ class App:
 
     def frame(self, now):
         st = self.state
+        # ly draws a frame every animation_frame_delay ms.
+        elapsed = (now - self.last_tick) * 1000
+        self.last_tick = now
+
+        if self.wallpaper:
+            for v in self.views:
+                if v.awaiting_draw:
+                    continue
+                v.step(1)
+                v.present()
+            st.animating = any(v.anim is not None and v.anim.animate for v in self.views)
+            return
+
         if now - self.last_blink >= CURSOR_BLINK:
             self.last_blink = now
             self.cursor_on = not self.cursor_on
 
-        # ly draws a frame every animation_frame_delay ms.
-        elapsed = (now - self.last_tick) * 1000
-        self.last_tick = now
-        budget = max(1, int(elapsed // max(1, st.config.animation_frame_delay)))
         for v in self.views:
+            step_delay = v.anim.frame_delay if v.anim is not None else st.config.animation_frame_delay
+            budget = max(1, int(elapsed // max(1, step_delay)))
             v.step(budget)
         st.animating = any(v.anim is not None and v.anim.animate for v in self.views)
 
@@ -761,44 +859,4 @@ class App:
         self.cascade_rest_until = None
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="ly-lock",
-        description="Lock the screen with ly's login screen.",
-    )
-    parser.add_argument(
-        "-c",
-        "--config",
-        default=os.environ.get("LY_LOCK_CONFIG", DEFAULT_CONFIG_PATH),
-        help=f"ly config file (default: {DEFAULT_CONFIG_PATH})",
-    )
-    parser.add_argument(
-        "--preview",
-        action="store_true",
-        help="show the lock screen in a normal window without locking",
-    )
-    parser.add_argument(
-        "--align",
-        choices=("center", "topleft"),
-        default=os.environ.get("LY_LOCK_ALIGN", "center"),
-        help="where the cell grid sits when it does not fill the screen (default: center)",
-    )
-    parser.add_argument(
-        "--greeter",
-        action="store_true",
-        help="log in through greetd instead of unlocking: draw fullscreen and start --session-cmd",
-    )
-    parser.add_argument("--user", help="the user to log in (default: the current user)")
-    parser.add_argument("--session-cmd", help="the command greetd starts after login (with --greeter)")
-    parser.add_argument("--session-desktop", help="the session's desktop name, such as hyprland-uwsm")
-    parser.add_argument("--done-file", help="create this file once greetd accepts the login (with --greeter)")
-    parser.add_argument("-v", "--version", action="version", version=f"ly-lock {__version__}")
-    args = parser.parse_args(argv)
-    if args.greeter and not (args.user and args.session_cmd):
-        parser.error("--greeter needs --user and --session-cmd")
-    try:
-        app = App(args)
-    except (OSError, ValueError) as err:
-        log(str(err))
-        return 1
-    return app.run()
+from .cli import main  # noqa: E402, F401

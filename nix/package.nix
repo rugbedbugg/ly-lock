@@ -5,6 +5,7 @@
   gobject-introspection,
   gtk4,
   gtk4-layer-shell,
+  kbd,
 }:
 
 python3Packages.buildPythonApplication {
@@ -34,12 +35,17 @@ python3Packages.buildPythonApplication {
 
   nativeCheckInputs = [ python3Packages.pytestCheckHook ];
 
+  preCheck = ''
+    export LY_LOCK_FONT_DIRS=${kbd}/share/consolefonts
+  '';
+
   # Wrap once, with both the GApps and the Python environment.
   dontWrapGApps = true;
   preFixup = ''
     makeWrapperArgs+=(
       "''${gappsWrapperArgs[@]}"
       --set LY_LOCK_LAYER_SHELL ${gtk4-layer-shell}/lib/libgtk4-layer-shell.so.0
+      --set-default LY_LOCK_FONT_DIRS ${kbd}/share/consolefonts
     )
   '';
 

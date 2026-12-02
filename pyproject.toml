@@ -22,7 +22,7 @@ classifiers = [
 Homepage = "https://github.com/rugbedbugg/ly-lock"
 
 [project.scripts]
-ly-lock = "ly_lock.app:main"
+ly-lock = "ly_lock.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["ly_lock*"]
