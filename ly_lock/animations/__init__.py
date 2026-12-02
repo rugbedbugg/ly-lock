@@ -71,6 +71,14 @@ def create(config, width, height, rng, np_rng, colors, log):
         except DurError as err:
             log(f"dur_file: {err}")
             return None
+    if name == "plankton":
+        from .plankton import Plankton
+
+        return Plankton(config, width, height, np_rng, colors)
+    if name == "tokyo":
+        from .tokyo import Tokyo
+
+        return Tokyo(config, width, height, np_rng, colors)
     if name != "none":
         log(f"unknown animation {name!r}")
     return None

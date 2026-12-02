@@ -7,7 +7,7 @@ from helpers import make_buffer
 
 from ly_lock.animations import create
 from ly_lock.config import Config
-from ly_lock.console import ColorModel
+from ly_lock.console import DIRECT_RGB, ColorModel
 
 W, H = 48, 20
 
@@ -105,3 +105,29 @@ def test_missing_dur_file_means_no_animation():
         create(config, W, H, random.Random(1), np.random.default_rng(1), ColorModel(True), lambda m: None)
         is None
     )
+
+
+def test_plankton_and_tokyo_scenes():
+    for name in ("plankton", "tokyo"):
+        a = build(name, plankton_seed=7, tokyo_seed=7)
+        b = build(name, plankton_seed=7, tokyo_seed=7)
+        a.seek(2.0)
+        b.seek(2.0)
+        ba, bb = make_buffer(W, H), make_buffer(W, H)
+        a.paint(ba)
+        b.paint(bb)
+        assert (ba.ch == bb.ch).all()
+        assert (ba.fg == bb.fg).all()
+        assert (ba.bg == bb.bg).all()
+        assert (ba.bg & DIRECT_RGB).all()
+
+        a.seek(22.0)
+        ba2 = make_buffer(W, H)
+        a.paint(ba2)
+        assert not ((ba2.ch == ba.ch).all() and (ba2.fg == ba.fg).all() and (ba2.bg == ba.bg).all())
+
+        small_cfg = Config({"animation": name, "plankton_seed": 7, "tokyo_seed": 7})
+        small = create(small_cfg, 24, 8, random.Random(1), np.random.default_rng(1), ColorModel(True), print)
+        assert small is not None
+        small.seek(10.0)
+        small.paint(make_buffer(24, 8))
