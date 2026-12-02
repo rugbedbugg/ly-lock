@@ -29,7 +29,7 @@ optdepends=(
 )
 backup=('etc/pam.d/ly-lock')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('e81e1c9f0519c4c96acab26d5f3cc46930180422adecab5769dfbcd31da0c7b8')
+sha256sums=('4751450e787693351c116fd9f491d337ba85cdef18cb2b2bae20a92aa075856f')
 
 build() {
   cd "$pkgname-$pkgver"

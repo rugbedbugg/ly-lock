@@ -17,7 +17,7 @@ python3Packages.buildPythonApplication (finalAttrs: {
     owner = "rugbedbugg";
     repo = "ly-lock";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-SXZmoyMaSD5y0romuAPZJoo3zFM0Xd6EHlPKGMg5hd8=";
+    hash = "sha256-03rc6l/ZlVYJzWlNLrNEcXLJdVtrMYCs+y1pTXhsbKw=";
   };
 
   build-system = [ python3Packages.setuptools ];
