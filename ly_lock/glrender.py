@@ -14,6 +14,8 @@ os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 
 from OpenGL import GL
 
+from .console import DIRECT_RGB
+
 ATLAS_COLS = 32
 
 VERTEX = """
@@ -28,8 +30,8 @@ FRAGMENT = """
 precision highp float;
 precision highp int;
 uniform sampler2D atlas;
-uniform sampler2D cells;
-uniform vec3 palette[16];
+uniform sampler2D fg_cells;
+uniform sampler2D bg_cells;
 uniform ivec2 cell_size;
 uniform ivec2 grid;
 uniform ivec2 origin;
@@ -44,16 +46,17 @@ void main() {
         color = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    ivec4 v = ivec4(texelFetch(cells, c, 0) * 255.0 + 0.5);
-    int glyph = v.r + v.g * 256;
+    ivec4 fv = ivec4(texelFetch(fg_cells, c, 0) * 255.0 + 0.5);
+    ivec4 bv = ivec4(texelFetch(bg_cells, c, 0) * 255.0 + 0.5);
+    int glyph = fv.a + (bv.a & 127) * 256;
     ivec2 inner = p - c * cell_size;
     ivec2 a = ivec2((glyph % ATLAS_COLS) * cell_size.x + inner.x,
                     (glyph / ATLAS_COLS) * cell_size.y + inner.y);
     bool on = texelFetch(atlas, a, 0).r > 0.5;
-    if (v.a != 0 && inner.y >= cell_size.y - cursor_rows) {
+    if ((bv.a & 128) != 0 && inner.y >= cell_size.y - cursor_rows) {
         on = !on;
     }
-    color = vec4(on ? palette[v.b & 15] : palette[v.b >> 4], 1.0);
+    color = vec4(vec3(on ? fv.rgb : bv.rgb) / 255.0, 1.0);
 }
 """
 
@@ -64,25 +67,42 @@ class GLRenderer:
     def __init__(self, font, palette, center=True):
         self.font = font
         self.center = center
-        self.palette = np.array(palette, dtype=np.float32).reshape(16, 3) / 255.0
+        self.palette_u32 = np.array([(r << 16) | (g << 8) | b for r, g, b in palette], dtype=np.uint32)
         self.cursor_rows = 1 if font.height < 10 else 2
-        self.cells = None
+        self.fg_cells = None
+        self.bg_cells = None
         self.cells_changed = False
         self.program = None
 
     def update(self, buf, cursor=None):
-        """Pack the buffer into the cell grid. Returns True if it changed."""
+        """Pack the buffer into the cell grids. Returns True if anything changed."""
         glyph = self.font.glyph_indices(buf.ch)
-        cells = np.empty((buf.height, buf.width, 4), dtype=np.uint8)
-        cells[..., 0] = glyph & 0xFF
-        cells[..., 1] = glyph >> 8
-        cells[..., 2] = buf.fg | (buf.bg << 4)
-        cells[..., 3] = 0
+        fg24 = np.where(buf.fg & DIRECT_RGB, buf.fg, self.palette_u32[buf.fg & np.uint32(15)])
+        bg24 = np.where(buf.bg & DIRECT_RGB, buf.bg, self.palette_u32[buf.bg & np.uint32(15)])
+
+        fg_cells = np.empty((buf.height, buf.width, 4), dtype=np.uint8)
+        fg_cells[..., 0] = (fg24 >> 16) & 0xFF
+        fg_cells[..., 1] = (fg24 >> 8) & 0xFF
+        fg_cells[..., 2] = fg24 & 0xFF
+        fg_cells[..., 3] = glyph & 0xFF
+
+        bg_cells = np.empty((buf.height, buf.width, 4), dtype=np.uint8)
+        bg_cells[..., 0] = (bg24 >> 16) & 0xFF
+        bg_cells[..., 1] = (bg24 >> 8) & 0xFF
+        bg_cells[..., 2] = bg24 & 0xFF
+        bg_cells[..., 3] = (glyph >> 8) & 0x7F
+
         if cursor is not None and 0 <= cursor[0] < buf.width and 0 <= cursor[1] < buf.height:
-            cells[cursor[1], cursor[0], 3] = 1
-        if self.cells is not None and self.cells.shape == cells.shape and (self.cells == cells).all():
+            bg_cells[cursor[1], cursor[0], 3] |= 0x80
+        if (
+            self.fg_cells is not None
+            and self.fg_cells.shape == fg_cells.shape
+            and np.array_equal(self.fg_cells, fg_cells)
+            and np.array_equal(self.bg_cells, bg_cells)
+        ):
             return False
-        self.cells = cells
+        self.fg_cells = fg_cells
+        self.bg_cells = bg_cells
         self.cells_changed = True
         return True
 
@@ -101,7 +121,7 @@ class GLRenderer:
         if not GL.glGetProgramiv(self.program, GL.GL_LINK_STATUS):
             raise RuntimeError(GL.glGetProgramInfoLog(self.program).decode())
         self.vao = GL.glGenVertexArrays(1)
-        self.atlas_tex, self.cells_tex = GL.glGenTextures(2)
+        self.atlas_tex, self.fg_tex, self.bg_tex = GL.glGenTextures(3)
         GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
 
         # Atlas: ATLAS_COLS glyphs per row, one byte per pixel.
@@ -124,7 +144,7 @@ class GLRenderer:
 
     def unrealize(self):
         if self.program is not None:
-            GL.glDeleteTextures([self.atlas_tex, self.cells_tex])
+            GL.glDeleteTextures([self.atlas_tex, self.fg_tex, self.bg_tex])
             GL.glDeleteVertexArrays(1, [self.vao])
             GL.glDeleteProgram(self.program)
             self.program = None
@@ -133,10 +153,11 @@ class GLRenderer:
         GL.glViewport(0, 0, width_px, height_px)
         GL.glClearColor(0.0, 0.0, 0.0, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-        if self.cells is None or self.program is None:
+        if self.fg_cells is None or self.program is None:
             return
         if self.cells_changed:
-            self._texture(self.cells_tex, GL.GL_RGBA8, GL.GL_RGBA, self.cells)
+            self._texture(self.fg_tex, GL.GL_RGBA8, GL.GL_RGBA, self.fg_cells)
+            self._texture(self.bg_tex, GL.GL_RGBA8, GL.GL_RGBA, self.bg_cells)
             self.cells_changed = False
         p = self.program
         GL.glUseProgram(p)
@@ -144,11 +165,13 @@ class GLRenderer:
         GL.glBindTexture(GL.GL_TEXTURE_2D, self.atlas_tex)
         GL.glUniform1i(GL.glGetUniformLocation(p, "atlas"), 0)
         GL.glActiveTexture(GL.GL_TEXTURE1)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, self.cells_tex)
-        GL.glUniform1i(GL.glGetUniformLocation(p, "cells"), 1)
-        GL.glUniform3fv(GL.glGetUniformLocation(p, "palette"), 16, self.palette)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self.fg_tex)
+        GL.glUniform1i(GL.glGetUniformLocation(p, "fg_cells"), 1)
+        GL.glActiveTexture(GL.GL_TEXTURE2)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self.bg_tex)
+        GL.glUniform1i(GL.glGetUniformLocation(p, "bg_cells"), 2)
         GL.glUniform2i(GL.glGetUniformLocation(p, "cell_size"), self.font.width, self.font.height)
-        rows, cols = self.cells.shape[:2]
+        rows, cols = self.fg_cells.shape[:2]
         GL.glUniform2i(GL.glGetUniformLocation(p, "grid"), cols, rows)
         # Place the grid like the CPU renderer does.
         top = left = 0

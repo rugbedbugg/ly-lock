@@ -16,6 +16,10 @@ import struct
 
 import numpy as np
 
+# Tag on resolved Buffer colors indicating 24-bit 0x01RRGGBB instead of a
+# 16-color VT palette index.
+DIRECT_RGB = 0x01000000
+
 # termbox2 styles in the top byte of a ly color.
 TB_BOLD = 0x01000000
 TB_UNDERLINE = 0x02000000
@@ -94,11 +98,24 @@ def _vt_color_param(name, default):
         return default
 
 
-class ColorModel:
-    """Turns a ly fg/bg pair into palette indices, like the console does."""
+def pack_rgb(r, g, b):
+    """Pack 8-bit RGB channels into a tagged 0x01RRGGBB cell color."""
+    if isinstance(r, np.ndarray) or isinstance(g, np.ndarray) or isinstance(b, np.ndarray):
+        return (
+            np.uint32(DIRECT_RGB)
+            | ((np.asarray(r, dtype=np.uint32) & np.uint32(0xFF)) << np.uint32(16))
+            | ((np.asarray(g, dtype=np.uint32) & np.uint32(0xFF)) << np.uint32(8))
+            | (np.asarray(b, dtype=np.uint32) & np.uint32(0xFF))
+        )
+    return DIRECT_RGB | ((int(r) & 0xFF) << 16) | ((int(g) & 0xFF) << 8) | (int(b) & 0xFF)
 
-    def __init__(self, full_color=True):
+
+class ColorModel:
+    """Turns a ly fg/bg pair into palette indices or 0x01RRGGBB colors."""
+
+    def __init__(self, full_color=True, true_color=False):
         self.full_color = full_color
+        self.true_color = true_color
         # VGA attribute indices the kernel substitutes for italic, underline
         # and dim text (vt.italic, vt.underline, and vc_halfcolor = 8).
         self.itcolor = _vt_color_param("italic", 2)
@@ -107,7 +124,7 @@ class ColorModel:
         self._cache = {}
 
     def resolve(self, fg, bg):
-        """(fg, bg) as ANSI palette indices 0-15."""
+        """(fg, bg) as ANSI palette indices 0-15 or tagged 0x01RRGGBB values."""
         key = (fg, bg)
         hit = self._cache.get(key)
         if hit is None:
@@ -115,6 +132,23 @@ class ColorModel:
         return hit
 
     def _resolve(self, fg, bg):
+        if self.true_color:
+            fg_default = (fg & 0xFFFFFF) == 0 and not (fg & TB_HI_BLACK)
+            bg_default = (bg & 0xFFFFFF) == 0 and not (bg & TB_HI_BLACK)
+            out_fg = (
+                (15 if (fg & TB_BOLD) else 7)
+                if fg_default
+                else (DIRECT_RGB | (0 if (fg & TB_HI_BLACK) else (fg & 0xFFFFFF)))
+            )
+            out_bg = (
+                0
+                if bg_default
+                else (DIRECT_RGB | (0 if (bg & TB_HI_BLACK) else (bg & 0xFFFFFF)))
+            )
+            if (fg & TB_REVERSE) or (bg & TB_REVERSE):
+                out_fg, out_bg = out_bg, out_fg
+            return out_fg, out_bg
+
         # SGR0: the default color 0x07, everything off.
         color = 0x07
         intensity = 1  # 0 half, 1 normal, 2 bold

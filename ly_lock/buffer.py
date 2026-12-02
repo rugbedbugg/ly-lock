@@ -30,8 +30,8 @@ class Buffer:
         self.colors = colors
         self.default_fg, self.default_bg = colors.resolve(0, 0)
         self.ch = np.full((height, width), SPACE, dtype=np.int32)
-        self.fg = np.full((height, width), self.default_fg, dtype=np.uint8)
-        self.bg = np.full((height, width), self.default_bg, dtype=np.uint8)
+        self.fg = np.full((height, width), self.default_fg, dtype=np.uint32)
+        self.bg = np.full((height, width), self.default_bg, dtype=np.uint32)
 
     def clear(self):
         """tb_clear(): blank cells in the terminal's default colors."""

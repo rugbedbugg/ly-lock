@@ -89,6 +89,13 @@ SCHEMA = {
     "margin_box_v": (INT, False, 1),
     "numlock": (BOOL, False, False),
     "path": (STR, True, "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+    "plankton_at": (FLOAT, False, 0.0),
+    "plankton_cliff": (FLOAT, False, 22.0),
+    "plankton_fps": (INT, False, 30),
+    "plankton_moon": (FLOAT, False, 0.0),
+    "plankton_period": (FLOAT, False, 7.0),
+    "plankton_seed": (INT, True, None),
+    "plankton_swell": (FLOAT, False, 1.1),
     "restart_cmd": (STR, False, "/sbin/shutdown -r now"),
     "restart_key": (STR, False, "F2"),
     "save": (BOOL, False, True),
@@ -104,6 +111,13 @@ SCHEMA = {
     "sleep_key": (STR, False, "F3"),
     "start_cmd": (STR, True, None),
     "text_in_center": (BOOL, False, False),
+    "tokyo_at": (FLOAT, False, 0.0),
+    "tokyo_density": (FLOAT, False, 1.0),
+    "tokyo_fps": (INT, False, 30),
+    "tokyo_seed": (INT, True, None),
+    "tokyo_unicode_signs": (BOOL, False, False),
+    "tokyo_wash": (BOOL, False, True),
+    "true_color": (BOOL, False, False),
     "tty": (INT, False, 2),
     "vi_default_mode": (STR, False, "normal"),
     "vi_mode": (BOOL, False, False),
@@ -120,7 +134,7 @@ RENAMED = {
     "min_refresh_delta": "animation_frame_delay",
 }
 
-ANIMATIONS = ("none", "doom", "matrix", "colormix", "gameoflife", "dur_file")
+ANIMATIONS = ("none", "doom", "matrix", "colormix", "gameoflife", "dur_file", "plankton", "tokyo")
 BIGCLOCKS = ("none", "en", "fa")
 DUR_ALIGNMENTS = (
     "topleft",
@@ -224,7 +238,7 @@ LANG_DEFAULTS = {
 class Config:
     """Parsed settings, with ly's defaults for anything missing."""
 
-    def __init__(self, values=None, binds=None, labels=None, path=None):
+    def __init__(self, values=None, binds=None, labels=None, path=None, user_path=None):
         self.values = {name: spec[2] for name, spec in SCHEMA.items()}
         if values:
             self.values.update(values)
@@ -233,12 +247,22 @@ class Config:
         # [lbl:ID] sections: id -> {"name", "cmd", "refresh"}
         self.labels = labels or {}
         self.path = path
+        self.user_path = user_path
 
     def __getattr__(self, name):
         try:
             return self.__dict__["values"][name]
         except KeyError:
             raise AttributeError(name) from None
+
+
+def user_config_path():
+    """Path to the user's ly-lock override file, or None when disabled."""
+    override = os.environ.get("LY_LOCK_USER_CONFIG")
+    if override is not None:
+        return override or None
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "ly-lock", "config.ini")
 
 
 def parse_value(kind, optional, raw):
@@ -282,17 +306,14 @@ def read_ini(path):
     return sections
 
 
-def load_config(path=DEFAULT_CONFIG_PATH):
-    """Read ly's config.ini. Missing file or bad values fall back to defaults.
-
-    Returns the config and a list of warnings to show or log.
-    """
+def _parse_config(path, suppress_missing=False):
     warnings = []
     try:
         sections = read_ini(path)
     except OSError as err:
-        warnings.append(f"{path}: {err.strerror}, using ly's defaults")
-        return Config(path=path), warnings
+        if not suppress_missing:
+            warnings.append(f"{path}: {err.strerror}, using ly's defaults")
+        return {}, {}, {}, warnings
 
     values = {}
     for key, raw in sections.pop("", {}).items():
@@ -320,7 +341,24 @@ def load_config(path=DEFAULT_CONFIG_PATH):
                 "cmd": entries.get("cmd"),
                 "refresh": refresh,
             }
-    return Config(values, binds, labels, path), warnings
+    return values, binds, labels, warnings
+
+
+def load_config(path=DEFAULT_CONFIG_PATH, user_path=None):
+    """Read ly's config.ini and optionally overlay a user override file.
+
+    Missing file or bad values fall back to defaults. Returns the config and
+    a list of warnings to show or log.
+    """
+    has_user = bool(user_path and os.path.isfile(user_path))
+    values, binds, labels, warnings = _parse_config(path, suppress_missing=has_user)
+    if has_user:
+        u_vals, u_binds, u_labels, u_warn = _parse_config(user_path, suppress_missing=True)
+        values.update(u_vals)
+        binds.update(u_binds)
+        labels.update(u_labels)
+        warnings.extend(u_warn)
+    return Config(values, binds, labels, path, user_path if has_user else None), warnings
 
 
 def load_lang(config):
@@ -330,15 +368,22 @@ def load_lang(config):
     any key the file lacks, or for every key when the file is missing.
     """
     lang = dict(LANG_DEFAULTS)
-    base = os.path.dirname(config.path or DEFAULT_CONFIG_PATH)
-    path = os.path.join(base, "lang", f"{config.lang}.ini")
-    try:
-        entries = read_ini(path).get("", {})
-    except OSError:
+    dirs = []
+    for p in (getattr(config, "user_path", None), config.path or DEFAULT_CONFIG_PATH):
+        if p:
+            d = os.path.dirname(p)
+            if d not in dirs:
+                dirs.append(d)
+    for base in dirs:
+        path = os.path.join(base, "lang", f"{config.lang}.ini")
+        try:
+            entries = read_ini(path).get("", {})
+        except OSError:
+            continue
+        for key, value in entries.items():
+            if key in lang:
+                lang[key] = value
         return lang
-    for key, value in entries.items():
-        if key in lang:
-            lang[key] = value
     return lang
 
 

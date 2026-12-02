@@ -4,7 +4,17 @@ import struct
 import numpy as np
 import pytest
 
-from ly_lock.console import TB_BOLD, TB_BRIGHT, TB_HI_BLACK, TB_REVERSE, ColorModel, Font, find_font
+from ly_lock.console import (
+    DIRECT_RGB,
+    TB_BOLD,
+    TB_BRIGHT,
+    TB_HI_BLACK,
+    TB_REVERSE,
+    ColorModel,
+    Font,
+    find_font,
+    pack_rgb,
+)
 
 WHITE, GREEN, RED = 0x00FFFFFF, 0x0000FF00, 0x00FF0000
 
@@ -84,3 +94,19 @@ def test_font_override(monkeypatch, tmp_path):
     assert find_font() == str(tmp_path / "x.psf")
     monkeypatch.delenv("LY_LOCK_FONT")
     assert os.path.isabs(find_font("/abs/font.psf"))
+
+
+def test_true_color_model():
+    m = ColorModel(full_color=True, true_color=True)
+    assert m.resolve(0, 0) == (7, 0)
+    assert m.resolve(TB_BOLD, 0) == (15, 0)
+    assert m.resolve(0x00123456, 0x00654321) == (DIRECT_RGB | 0x123456, DIRECT_RGB | 0x654321)
+    assert m.resolve(TB_HI_BLACK, 0x00AABBCC) == (DIRECT_RGB, DIRECT_RGB | 0xAABBCC)
+    assert m.resolve(0x00112233 | TB_REVERSE, 0) == (0, DIRECT_RGB | 0x112233)
+    assert pack_rgb(0x12, 0x34, 0x56) == (DIRECT_RGB | 0x123456)
+    arr = pack_rgb(
+        np.array([0x12], dtype=np.uint8),
+        np.array([0x34], dtype=np.uint8),
+        np.array([0x56], dtype=np.uint8),
+    )
+    assert arr.dtype == np.uint32 and int(arr[0]) == (DIRECT_RGB | 0x123456)
