@@ -147,6 +147,47 @@ class Scene:
         self.bridge_above = b_mask & (self.Y < s)
         self.bridge_wet = b_mask & (self.Y >= s)
 
+        # Packed 1D indices for fast per-frame updates.
+        self.star_y, self.star_x = np.nonzero(self.stars[:s] & ~self.fuji_m)
+        self.star_str = self.star_strength[self.star_y, self.star_x]
+        self.star_ph = self.phase[self.star_y, self.star_x]
+
+        self.struct_packed = []
+        for name, smask, schars, scols in self.structures:
+            if name == "bridge":
+                continue
+            sy_i, sx_i = np.nonzero(smask)
+            x = round((self.tx if name == "tower" else self.sx) * w)
+            mast_ys = ()
+            if 0 <= x < w:
+                ys = np.flatnonzero(smask[:, x])
+                if len(ys):
+                    mast_ys = (int(ys[0]), int(ys[min(len(ys) - 1, max(1, len(ys) // 5))]))
+            self.struct_packed.append((name, sy_i, sx_i, schars[sy_i, sx_i], scols[sy_i, sx_i], x, mast_ys))
+
+        self.br_ab_y, self.br_ab_x = np.nonzero(self.bridge_above)
+        self.br_ab_ch = b_chars[self.br_ab_y, self.br_ab_x]
+        self.br_ab_col = b_cols[self.br_ab_y, self.br_ab_x]
+        self.br_ab_is_cable = self.bridge_cable[self.br_ab_y, self.br_ab_x]
+        self.br_ab_is_road = self.bridge_road[self.br_ab_y, self.br_ab_x]
+        self.br_ab_cable_u = self.u[self.br_ab_y[self.br_ab_is_cable], self.br_ab_x[self.br_ab_is_cable]]
+
+        self.br_wet_y, self.br_wet_x = np.nonzero(self.bridge_wet)
+        self.br_wet_ch = b_chars[self.br_wet_y, self.br_wet_x]
+        self.br_wet_col = b_cols[self.br_wet_y, self.br_wet_x]
+        self.br_wet_is_cable = self.bridge_cable[self.br_wet_y, self.br_wet_x]
+        self.br_wet_is_road = self.bridge_road[self.br_wet_y, self.br_wet_x]
+        self.br_wet_cable_u = self.u[self.br_wet_y[self.br_wet_is_cable], self.br_wet_x[self.br_wet_is_cable]]
+
+        self._night_cache = None
+        self._base_ch = np.empty((s, w), dtype=np.int32)
+        self._base_rgb = np.empty((s, w, 3), dtype=np.float32)
+        self._base_wash = np.empty((s, w, 3), dtype=np.float32)
+        self._src_sky = np.empty((s, w, 3), dtype=np.float32)
+        self._light = np.empty((h, w, 3), dtype=np.float32)
+        self._bloom = np.empty((h, w, 3), dtype=np.float32)
+        self._tmp_u8 = np.empty((h, w, 3), dtype=np.float32)
+
     def _pack_sprites(self):
         if self.windows:
             self.win_y = np.array([v.y for v in self.windows], dtype=np.int32)
@@ -449,17 +490,9 @@ class Scene:
         for x in range(2, w, max(6, w // 35)):
             self.put(x, deck, CH_STAR, (228.0, 211.0, 170.0))
 
-    def frame(self, t):
-        w, h, s = self.w, self.h, self.shore
-        ch, rgb = self.ch, self.rgb
-        ch[:] = CH_SPACE
-        rgb[:] = _f32(0.0)
-        self.layer[:] = False
-
-        dep = -0.6 + 8.1 * min(t, 20.0) / 20.0
-        night = float(_smooth((dep + 0.1) / 5.8))
-        sun = float(1.0 - _smooth((dep + 0.55) / 1.55))
-
+    def _render_backdrop(self, dep, night):
+        s, w = self.shore, self.w
+        ch, rgb, wash = self._base_ch, self._base_rgb, self._base_wash
         sky = np.broadcast_to(_mix((28.0, 39.0, 88.0), (8.0, 10.0, 23.0), night), (s, w, 3)).copy()
         sky += self.horizon[..., None] * (
             np.array((145.0, 102.0, 77.0), dtype=np.float32) * _f32((1.0 - night) * 0.78)
@@ -467,14 +500,14 @@ class Scene:
         sky += self.glow[..., None] * (
             np.array((153.0, 110.0, 58.0), dtype=np.float32) * _f32(1.0 - _smooth((dep + 0.6) / 4.1))
         )
-        self.wash[:s] = sky * _f32(0.22) + BG_F32 * _f32(0.60)
+        wash[:] = sky * _f32(0.22) + BG_F32 * _f32(0.60)
         sky *= _f32(0.80) + _f32(0.20) * self.noise2[:s, :, None]
 
         den = (_f32(0.31) + _f32(0.53) * self.horizon) * _f32(1.0 - night) + _f32(0.035 * night)
         n = self.noise[:s]
         vis = n < den
         v_sky = self.v[:s]
-        ch[:s] = np.where(
+        ch[:] = np.where(
             vis,
             np.where(
                 v_sky > _f32(0.51),
@@ -483,34 +516,72 @@ class Scene:
             ),
             CH_SPACE,
         )
-        rgb[:s] = sky * (_f32(0.47) + _f32(0.45) * self.noise2[:s, :, None]) * _f32(1.0 - 0.44 * night)
-
-        star = self.stars[:s] & (self.star_strength[:s] > _f32(0.90 - 0.85 * night))
-        if star.any():
-            tw = (
-                (_f32(0.73) + _f32(0.27) * np.sin(_f32(2.3 * t) + self.phase[:s][star]))
-                * self.star_strength[:s][star]
-                * _f32(0.14 + 0.86 * night)
-            )
-            ch[:s][star] = np.where(tw > _f32(0.94), CH_PLUS, CH_DOT)
-            rgb[:s][star] = tw[:, None] * np.array((84.0, 100.0, 151.0), dtype=np.float32)
+        rgb[:] = sky * (_f32(0.47) + _f32(0.45) * self.noise2[:s, :, None]) * _f32(1.0 - 0.44 * night)
 
         # Fuji
         m = self.fuji_m
-        ch[:s][m] = CH_SPACE
-        rgb[:s][m] = _f32(0.0)
-        self.wash[:s][m] = np.array((5.0, 6.0, 12.0), dtype=np.float32)
-        ch[:s][self.fuji_rock] = CH_DOT
-        rgb[:s][self.fuji_rock] = np.array((41.0, 43.0, 62.0), dtype=np.float32) * _f32(1.0 - 0.28 * night)
-        ch[:s][self.fuji_snow] = self.fuji_g[self.fuji_snow]
-        rgb[:s][self.fuji_snow] = (
+        ch[m] = CH_SPACE
+        rgb[m] = _f32(0.0)
+        wash[m] = np.array((5.0, 6.0, 12.0), dtype=np.float32)
+        ch[self.fuji_rock] = CH_DOT
+        rgb[self.fuji_rock] = np.array((41.0, 43.0, 62.0), dtype=np.float32) * _f32(1.0 - 0.28 * night)
+        ch[self.fuji_snow] = self.fuji_g[self.fuji_snow]
+        rgb[self.fuji_snow] = (
             np.array((114.0, 114.0, 153.0), dtype=np.float32)
             * _f32(1.0 - 0.43 * night)
             * self.fuji_snow_shade
         )
         rim = self.fuji_rim
-        ch[:s][rim] = np.where(np.abs(self.dx[rim]) < _f32(max(1.0, h * 0.023)), CH_DASH, self.fuji_g[rim])
-        rgb[:s][rim] = _mix((155.0, 135.0, 122.0), (57.0, 59.0, 86.0), night)
+        ch[rim] = np.where(np.abs(self.dx[rim]) < _f32(max(1.0, self.h * 0.023)), CH_DASH, self.fuji_g[rim])
+        rgb[rim] = _mix((155.0, 135.0, 122.0), (57.0, 59.0, 86.0), night)
+
+    def _bridge_colors(self, cols, is_cable, is_road, cable_u, a_br, rainbow, t):
+        br = cols * _f32(0.13 + 0.87 * a_br)
+        if cable_u.size:
+            phase = cable_u * _f32(4.4) + _f32(0.72 + t * 0.012)
+            bcolors = np.stack(
+                [
+                    _f32(0.55) + _f32(0.45) * np.cos(phase),
+                    _f32(0.55) + _f32(0.45) * np.cos(phase - _f32(2.094)),
+                    _f32(0.55) + _f32(0.45) * np.cos(phase + _f32(2.094)),
+                ],
+                axis=-1,
+            )
+            br_c = br[is_cable]
+            br[is_cable] = (
+                br_c * _f32(1.0 - rainbow) + br_c * (_f32(0.38) + _f32(0.75) * bcolors) * _f32(rainbow)
+            )
+        if is_road.any():
+            br[is_road] = cols[is_road] * _f32(0.50 + 0.50 * a_br)
+        return br
+
+    def frame(self, t):
+        w, h, s = self.w, self.h, self.shore
+        ch, rgb = self.ch, self.rgb
+
+        dep = -0.6 + 8.1 * min(t, 20.0) / 20.0
+        night = float(_smooth((dep + 0.1) / 5.8))
+        sun = float(1.0 - _smooth((dep + 0.55) / 1.55))
+
+        if self._night_cache != dep:
+            self._render_backdrop(dep, night)
+            self._night_cache = dep
+        np.copyto(ch[:s], self._base_ch)
+        np.copyto(rgb[:s], self._base_rgb)
+        np.copyto(self.wash[:s], self._base_wash)
+
+        if self.star_y.size:
+            s_mask = self.star_str > _f32(0.90 - 0.85 * night)
+            if s_mask.any():
+                sy_s = self.star_y[s_mask]
+                sx_s = self.star_x[s_mask]
+                tw = (
+                    (_f32(0.73) + _f32(0.27) * np.sin(_f32(2.3 * t) + self.star_ph[s_mask]))
+                    * self.star_str[s_mask]
+                    * _f32(0.14 + 0.86 * night)
+                )
+                ch[sy_s, sx_s] = np.where(tw > _f32(0.94), CH_PLUS, CH_DOT)
+                rgb[sy_s, sx_s] = tw[:, None] * np.array((84.0, 100.0, 151.0), dtype=np.float32)
 
         if sun > 0.025:
             ridge = self.fuji[0]
@@ -554,7 +625,6 @@ class Scene:
                 sx, sy = self.sign_x[vis_s], self.sign_y[vis_s]
                 ch[sy, sx] = self.sign_ch[vis_s]
                 rgb[sy, sx] = self.sign_rgb[vis_s] * power[vis_s, None]
-                self.layer[sy, sx] = True
 
         if self.beacon_x.size:
             pulse = _f32(0.07) + _f32(0.93) * (
@@ -563,7 +633,6 @@ class Scene:
             ch[self.beacon_y, self.beacon_x] = CH_DOT
             beacon_rgb = np.array((244.0, 48.0, 53.0), dtype=np.float32)
             rgb[self.beacon_y, self.beacon_x] = pulse[:, None] * beacon_rgb
-            self.layer[self.beacon_y, self.beacon_x] = True
 
         levels = {
             "bridge": float(_smooth((t - 4.0) / 1.6)),
@@ -572,20 +641,15 @@ class Scene:
         }
         rainbow = float(_smooth((t - 15.5) / 1.7))
 
-        for name, smask, schars, scols in self.structures:
-            if name == "bridge":
-                continue
+        mast_light = _f32(0.16 + 0.84 * float(t % 1.6 < 0.24))
+        mast_col = np.array((229.0, 47.0, 57.0), dtype=np.float32) * mast_light
+        for name, sy_i, sx_i, schars, scols, x, mast_ys in self.struct_packed:
             a = levels[name]
-            ch[smask] = schars[smask]
-            rgb[smask] = scols[smask] * _f32(0.12 + 0.88 * a)
-            x = round((self.tx if name == "tower" else self.sx) * w)
-            if 0 <= x < w:
-                ys = np.flatnonzero(smask[:, x])
-                if len(ys):
-                    light_val = _f32(0.16 + 0.84 * float(t % 1.6 < 0.24))
-                    mast_col = np.array((229.0, 47.0, 57.0), dtype=np.float32) * light_val
-                    for yy in (ys[0], ys[min(len(ys) - 1, max(1, len(ys) // 5))]):
-                        self.put(x, yy, CH_DOT, mast_col)
+            ch[sy_i, sx_i] = schars
+            rgb[sy_i, sx_i] = scols * _f32(0.12 + 0.88 * a)
+            for yy in mast_ys:
+                ch[yy, x] = CH_DOT
+                rgb[yy, x] = mast_col
 
         if 1.0 < t % 38.0 < 19.5:
             q = (t % 38.0 - 1.0) / 18.5
@@ -597,34 +661,23 @@ class Scene:
             if (t * 0.8) % 1.0 < 0.06 or 0.12 < (t * 0.8) % 1.0 < 0.17:
                 self.put(xx + 1, yy, CH_DOT, (205.0, 224.0, 249.0))
 
-        # Bridge
+        # Bridge (above water)
         a_br = levels["bridge"]
-        phase = self.u * _f32(4.4) + _f32(0.72 + t * 0.012)
-        bcolors = np.stack(
-            [
-                _f32(0.55) + _f32(0.45) * np.cos(phase),
-                _f32(0.55) + _f32(0.45) * np.cos(phase - _f32(2.094)),
-                _f32(0.55) + _f32(0.45) * np.cos(phase + _f32(2.094)),
-            ],
-            axis=-1,
-        )
-        br = self.bridge_cols * _f32(0.13 + 0.87 * a_br)
-        br[self.bridge_cable] = (
-            br[self.bridge_cable] * _f32(1.0 - rainbow)
-            + br[self.bridge_cable] * (_f32(0.38) + _f32(0.75) * bcolors[self.bridge_cable]) * _f32(rainbow)
-        )
-        br[self.bridge_road] = self.bridge_cols[self.bridge_road] * _f32(0.50 + 0.50 * a_br)
-        ch[self.bridge_above] = self.bridge_chars[self.bridge_above]
-        rgb[self.bridge_above] = br[self.bridge_above]
+        if self.br_ab_y.size:
+            ch[self.br_ab_y, self.br_ab_x] = self.br_ab_ch
+            rgb[self.br_ab_y, self.br_ab_x] = self._bridge_colors(
+                self.br_ab_col, self.br_ab_is_cable, self.br_ab_is_road, self.br_ab_cable_u, a_br, rainbow, t
+            )
         for j in range(11):
             xx = int((j * w / 11.0 + t * (2.4 if j % 2 else -1.8)) % w)
             t_col = (245.0, 225.0, 179.0) if j % 2 else (173.0, 55.0, 38.0)
             self.put(xx, self.deck, CH_STAR if j % 2 else CH_DOT, t_col)
 
         # Vectorized water reflections across rows s..h
-        src = rgb.copy()
-        src[ch == CH_SPACE] = _f32(0.0)
-        sw = self.wash.copy()
+        src = self._src_sky
+        np.copyto(src, rgb[:s])
+        src[ch[:s] == CH_SPACE] = _f32(0.0)
+        sw = self.wash[:s]
         d = self.water_d
         wave = np.sin(self.water_xs * _f32(0.065) + _f32(6.0) * d - _f32(1.45 * t)) + _f32(0.65) * np.sin(
             self.water_xs * _f32(0.19) + _f32(20.0) * d + _f32(1.03 * t)
@@ -634,8 +687,12 @@ class Scene:
         c = src[self.water_sy, ix] * _f32(0.91)
         c = np.where(self.water_has_prev, np.maximum(c, src[self.water_sy_prev, ix] * _f32(0.48)), c)
         amb = sw[self.water_sy, ix] * _f32(1.23) + np.array((15.0, 17.0, 25.0), dtype=np.float32)
-        c = np.maximum(c, np.roll(c, 1, axis=1) * _f32(0.53))
-        c = np.maximum(c, np.roll(c, -1, axis=1) * _f32(0.48))
+        c_orig = c.copy()
+        c[:, 1:] = np.maximum(c[:, 1:], c_orig[:, :-1] * _f32(0.53))
+        c[:, 0] = np.maximum(c[:, 0], c_orig[:, -1] * _f32(0.53))
+        c_mid = c.copy()
+        c[:, :-1] = np.maximum(c[:, :-1], c_mid[:, 1:] * _f32(0.48))
+        c[:, -1] = np.maximum(c[:, -1], c_mid[:, 0] * _f32(0.48))
         crest = _f32(0.5) + _f32(0.5) * np.sin(
             self.water_xs * _f32(0.21) + _f32(33.0) * d - _f32(2.0 * t) + self.water_sin_xs
         )
@@ -657,8 +714,17 @@ class Scene:
         )
         rgb[s:h] = c
 
-        ch[self.bridge_wet] = self.bridge_chars[self.bridge_wet]
-        rgb[self.bridge_wet] = br[self.bridge_wet]
+        if self.br_wet_y.size:
+            ch[self.br_wet_y, self.br_wet_x] = self.br_wet_ch
+            rgb[self.br_wet_y, self.br_wet_x] = self._bridge_colors(
+                self.br_wet_col,
+                self.br_wet_is_cable,
+                self.br_wet_is_road,
+                self.br_wet_cable_u,
+                a_br,
+                rainbow,
+                t,
+            )
 
         # Yakatabune (lantern boat)
         xx = round((0.055 + (t * 0.0105) % 1.10) * w) - 3
@@ -711,13 +777,24 @@ class Scene:
             )
             self.put(xx + k, yy + 1, CH_DASH if k % 2 else CH_TILDE, (75.0, 79.0, 81.0))
 
-        # Cell-scale bloom
-        light = np.maximum(rgb - _f32(65.0), _f32(0.0))
+        # Cell-scale bloom (in-place slices instead of 4x np.roll)
+        light = self._light
+        np.subtract(rgb, _f32(65.0), out=light)
+        np.maximum(light, _f32(0.0), out=light)
         light[ch == CH_SPACE] = _f32(0.0)
-        bloom = light * _f32(0.065)
-        for axis in (0, 1):
-            bloom += np.roll(light, 1, axis=axis) * _f32(0.034) + np.roll(light, -1, axis=axis) * _f32(0.034)
-        self.wash[:] = np.clip(self.wash + bloom, _f32(0.0), _f32(70.0))
+        bloom = self._bloom
+        np.multiply(light, _f32(0.065), out=bloom)
+        k = _f32(0.034)
+        bloom[1:] += light[:-1] * k
+        bloom[0] += light[-1] * k
+        bloom[:-1] += light[1:] * k
+        bloom[-1] += light[0] * k
+        bloom[:, 1:] += light[:, :-1] * k
+        bloom[:, 0] += light[:, -1] * k
+        bloom[:, :-1] += light[:, 1:] * k
+        bloom[:, -1] += light[:, 0] * k
+        self.wash += bloom
+        np.clip(self.wash, _f32(0.0), _f32(70.0), out=self.wash)
         return ch, rgb, self.wash
 
 
@@ -749,7 +826,7 @@ class Tokyo(Animation):
     def advance(self):
         now = time.monotonic()
         dt = now - self.previous
-        if dt >= self.frame_interval - 0.002:
+        if dt >= self.frame_interval * 0.75:
             self.t += dt
             self.previous = now
             return True
@@ -758,12 +835,27 @@ class Tokyo(Animation):
     def draw(self, buf):
         ch, rgb, wash = self.scene.frame(self.t)
         buf.ch[:, :] = ch
-        fg_u8 = np.clip(np.rint(rgb), 0, 255).astype(np.uint32)
-        fg = pack_rgb(fg_u8[..., 0], fg_u8[..., 1], fg_u8[..., 2])
+        tmp = self.scene._tmp_u8
+        np.rint(rgb, out=tmp)
+        np.clip(tmp, _f32(0.0), _f32(255.0), out=tmp)
+        fg_u8 = tmp.astype(np.uint8)
+        fg = (
+            np.uint32(DIRECT_RGB)
+            | (fg_u8[..., 0].astype(np.uint32) << np.uint32(16))
+            | (fg_u8[..., 1].astype(np.uint32) << np.uint32(8))
+            | fg_u8[..., 2].astype(np.uint32)
+        )
         fg[ch == CH_SPACE] = DIRECT_RGB
         buf.fg[:, :] = fg
         if self.use_wash:
-            bg_u8 = np.clip(np.rint(wash), 0, 255).astype(np.uint32)
-            buf.bg[:, :] = pack_rgb(bg_u8[..., 0], bg_u8[..., 1], bg_u8[..., 2])
+            np.rint(wash, out=tmp)
+            np.clip(tmp, _f32(0.0), _f32(255.0), out=tmp)
+            bg_u8 = tmp.astype(np.uint8)
+            buf.bg[:, :] = (
+                np.uint32(DIRECT_RGB)
+                | (bg_u8[..., 0].astype(np.uint32) << np.uint32(16))
+                | (bg_u8[..., 1].astype(np.uint32) << np.uint32(8))
+                | bg_u8[..., 2].astype(np.uint32)
+            )
         else:
             buf.bg[:, :] = BG_PACKED

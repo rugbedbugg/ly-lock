@@ -71,22 +71,36 @@ class GLRenderer:
         self.cursor_rows = 1 if font.height < 10 else 2
         self.fg_cells = None
         self.bg_cells = None
+        self._fg_work = None
+        self._bg_work = None
+        self._tex_shape = None
         self.cells_changed = False
         self.program = None
 
     def update(self, buf, cursor=None):
         """Pack the buffer into the cell grids. Returns True if anything changed."""
         glyph = self.font.glyph_indices(buf.ch)
-        fg24 = np.where(buf.fg & DIRECT_RGB, buf.fg, self.palette_u32[buf.fg & np.uint32(15)])
-        bg24 = np.where(buf.bg & DIRECT_RGB, buf.bg, self.palette_u32[buf.bg & np.uint32(15)])
+        if (buf.fg & DIRECT_RGB).all():
+            fg24 = buf.fg
+        else:
+            fg24 = np.where(buf.fg & DIRECT_RGB, buf.fg, self.palette_u32[buf.fg & np.uint32(15)])
+        if (buf.bg & DIRECT_RGB).all():
+            bg24 = buf.bg
+        else:
+            bg24 = np.where(buf.bg & DIRECT_RGB, buf.bg, self.palette_u32[buf.bg & np.uint32(15)])
 
-        fg_cells = np.empty((buf.height, buf.width, 4), dtype=np.uint8)
+        shape = (buf.height, buf.width, 4)
+        if self._fg_work is None or self._fg_work.shape != shape:
+            self._fg_work = np.empty(shape, dtype=np.uint8)
+            self._bg_work = np.empty(shape, dtype=np.uint8)
+        fg_cells = self._fg_work
+        bg_cells = self._bg_work
+
         fg_cells[..., 0] = (fg24 >> 16) & 0xFF
         fg_cells[..., 1] = (fg24 >> 8) & 0xFF
         fg_cells[..., 2] = fg24 & 0xFF
         fg_cells[..., 3] = glyph & 0xFF
 
-        bg_cells = np.empty((buf.height, buf.width, 4), dtype=np.uint8)
         bg_cells[..., 0] = (bg24 >> 16) & 0xFF
         bg_cells[..., 1] = (bg24 >> 8) & 0xFF
         bg_cells[..., 2] = bg24 & 0xFF
@@ -96,13 +110,13 @@ class GLRenderer:
             bg_cells[cursor[1], cursor[0], 3] |= 0x80
         if (
             self.fg_cells is not None
-            and self.fg_cells.shape == fg_cells.shape
+            and self.fg_cells.shape == shape
             and np.array_equal(self.fg_cells, fg_cells)
             and np.array_equal(self.bg_cells, bg_cells)
         ):
             return False
-        self.fg_cells = fg_cells
-        self.bg_cells = bg_cells
+        self.fg_cells, self._fg_work = fg_cells, self.fg_cells
+        self.bg_cells, self._bg_work = bg_cells, self.bg_cells
         self.cells_changed = True
         return True
 
@@ -133,6 +147,7 @@ class GLRenderer:
         atlas = atlas.reshape(rows, ATLAS_COLS, fh, fw).transpose(0, 2, 1, 3)
         atlas = np.ascontiguousarray(atlas.reshape(rows * fh, ATLAS_COLS * fw))
         self._texture(self.atlas_tex, GL.GL_R8, GL.GL_RED, atlas)
+        self._tex_shape = None
         self.cells_changed = True
 
     def _texture(self, tex, internal, fmt, data):
@@ -142,12 +157,18 @@ class GLRenderer:
         h, w = data.shape[:2]
         GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, internal, w, h, 0, fmt, GL.GL_UNSIGNED_BYTE, data)
 
+    def _subtexture(self, tex, fmt, data):
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+        h, w = data.shape[:2]
+        GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL.GL_UNSIGNED_BYTE, data)
+
     def unrealize(self):
         if self.program is not None:
             GL.glDeleteTextures([self.atlas_tex, self.fg_tex, self.bg_tex])
             GL.glDeleteVertexArrays(1, [self.vao])
             GL.glDeleteProgram(self.program)
             self.program = None
+            self._tex_shape = None
 
     def render(self, width_px, height_px):
         GL.glViewport(0, 0, width_px, height_px)
@@ -156,8 +177,14 @@ class GLRenderer:
         if self.fg_cells is None or self.program is None:
             return
         if self.cells_changed:
-            self._texture(self.fg_tex, GL.GL_RGBA8, GL.GL_RGBA, self.fg_cells)
-            self._texture(self.bg_tex, GL.GL_RGBA8, GL.GL_RGBA, self.bg_cells)
+            shape = self.fg_cells.shape[:2]
+            if self._tex_shape == shape:
+                self._subtexture(self.fg_tex, GL.GL_RGBA, self.fg_cells)
+                self._subtexture(self.bg_tex, GL.GL_RGBA, self.bg_cells)
+            else:
+                self._texture(self.fg_tex, GL.GL_RGBA8, GL.GL_RGBA, self.fg_cells)
+                self._texture(self.bg_tex, GL.GL_RGBA8, GL.GL_RGBA, self.bg_cells)
+                self._tex_shape = shape
             self.cells_changed = False
         p = self.program
         GL.glUseProgram(p)
