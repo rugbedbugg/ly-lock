@@ -189,7 +189,7 @@ class Canvas(Gtk.Widget):
         self.view.resize(width, height)
 
     def do_snapshot(self, snapshot):
-        self.view.awaiting_draw = False
+        self.view.frames += 1
         texture = self.view.texture
         if texture is None:
             return
@@ -230,7 +230,7 @@ class GLCanvas(Gtk.GLArea):
             self.view.gl.unrealize()
 
     def on_render(self, _area, _context):
-        self.view.awaiting_draw = False
+        self.view.frames += 1
         gl = self.view.gl
         if gl is not None:
             pw, ph = self.view.pixel_size
@@ -258,7 +258,9 @@ class View:
         self.shown_cursor = None
         self.texture = None
         self.pixels = None
-        self.awaiting_draw = False
+        # Frames drawn, and the frame clock time of the last wallpaper tick.
+        self.frames = 0
+        self.last_frame = None
         # Milliseconds per monitor refresh.
         self.period = 1000 / 60
         if app.use_gl:
@@ -277,11 +279,12 @@ class View:
         self.renderer = Renderer(self.font, self.app.palette, self.app.center)
         self.area = Canvas(self)
         self.size = (0, 0)
-        self.awaiting_draw = False
         root = old.get_root()
         if root is not None:
             root.set_child(self.area)
-            if not self.app.wallpaper:
+            if self.app.wallpaper:
+                self.app.start_wallpaper_ticks(self)
+            else:
                 self.area.grab_focus()
         return GLib.SOURCE_REMOVE
 
@@ -375,8 +378,6 @@ class View:
         self.shown_cursor = cursor
         if self.gl is not None:
             if self.gl.update(self.buf, cursor):
-                if self.app.wallpaper and self.area.get_mapped():
-                    self.awaiting_draw = True
                 self.area.queue_render()
                 return True
             return False
@@ -386,8 +387,6 @@ class View:
             self.texture = Gdk.MemoryTexture.new(
                 pw, ph, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, data, pw * 4
             )
-            if self.app.wallpaper and self.area.get_mapped():
-                self.awaiting_draw = True
             self.area.queue_draw()
             return True
         return False
@@ -498,7 +497,8 @@ class App:
             self.lock.connect("failed", lambda _l: (log("could not lock the session"), self.quit(1)))
             self.lock.connect("unlocked", lambda _l: self.quit(0))
             self.lock.lock()
-        self.schedule()
+        if not self.wallpaper:
+            self.schedule()
 
     def _on_signal(self):
         self.quit(0)
@@ -535,8 +535,33 @@ class App:
             rate = mon.get_refresh_rate()
             if rate > 0:
                 view.period = 1_000_000 / rate
+            self.start_wallpaper_ticks(view)
             self.monitor_windows[mon] = window
             window.present()
+
+    def start_wallpaper_ticks(self, view):
+        view.last_frame = None
+        view.area.add_tick_callback(self._on_wallpaper_tick, view)
+
+    def _on_wallpaper_tick(self, _widget, frame_clock, view):
+        if self.quitting or view not in self.views:
+            return GLib.SOURCE_REMOVE
+        if view.buf is None:
+            return GLib.SOURCE_CONTINUE
+        if view.anim is None or not view.anim.animate:
+            view.present()
+            return GLib.SOURCE_REMOVE
+        now_us = frame_clock.get_frame_time()
+        if view.last_frame is None:
+            elapsed = view.period
+        else:
+            elapsed = max(0.0, (now_us - view.last_frame) / 1000.0)
+        view.last_frame = now_us
+        step_delay = view.anim.frame_delay
+        budget = min(16, max(1, int(elapsed // max(1.0, step_delay))))
+        view.step(budget)
+        view.present()
+        return GLib.SOURCE_CONTINUE
 
     def on_monitor(self, _lock, monitor):
         window = Gtk.Window(application=self.gtk)
@@ -581,20 +606,16 @@ class App:
         if self.cascading:
             delay = CASCADE_STEP_MS
         elif self.state.animating:
-            active = [v for v in self.views if not (self.wallpaper and v.awaiting_draw)]
-            if self.wallpaper and not active:
-                delay = 100
-            else:
-                # Wake at most once per monitor refresh. frame() catches up on
-                # the ly frames in between.
-                period = min(v.period for v in active) if active else 1000 / 60
-                delays = [v.anim.frame_delay for v in active if v.anim is not None and v.anim.animate]
-                base = min(delays) if delays else self.state.config.animation_frame_delay
-                delay = max(base, period)
-                spent = (time.monotonic() - self.last_tick) * 1000
-                delay = max(1, round(delay - spent))
+            # Wake at most once per monitor refresh. frame() catches up on
+            # the ly frames in between.
+            period = min(v.period for v in self.views) if self.views else 1000 / 60
+            delays = [v.anim.frame_delay for v in self.views if v.anim is not None and v.anim.animate]
+            base = min(delays) if delays else self.state.config.animation_frame_delay
+            delay = max(base, period)
+            spent = (time.monotonic() - self.last_tick) * 1000
+            delay = max(1, round(delay - spent))
         else:
-            delay = 100 if self.wallpaper else 50
+            delay = 50
         GLib.timeout_add(delay, self.on_tick)
 
     def on_tick(self):
@@ -612,15 +633,6 @@ class App:
         # ly draws a frame every animation_frame_delay ms.
         elapsed = (now - self.last_tick) * 1000
         self.last_tick = now
-
-        if self.wallpaper:
-            for v in self.views:
-                if v.awaiting_draw:
-                    continue
-                v.step(1)
-                v.present()
-            st.animating = any(v.anim is not None and v.anim.animate for v in self.views)
-            return
 
         if now - self.last_blink >= CURSOR_BLINK:
             self.last_blink = now
