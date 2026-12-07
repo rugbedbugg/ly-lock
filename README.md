@@ -90,7 +90,7 @@ Options:
 - `-c`, `--config FILE`: read a different ly config. The default is `/etc/ly/config.ini`, overlaid by `~/.config/ly-lock/config.ini` when present (ignored with `--greeter` or `--no-user-config`).
 - `-a`, `--animation NAME`: override `animation` from config (`matrix`, `doom`, `colormix`, `gameoflife`, `dur_file`, `plankton`, `tokyo`, `none`).
 - `--preview`: show the lock screen in a normal window without locking. Unlocking closes the window.
-- `--wallpaper`: draw only the background animation on the desktop layer (`wlr-layer-shell` background layer), pausing automatically when occluded.
+- `--wallpaper`: draw only the background animation on the desktop layer (`wlr-layer-shell` background layer), pausing automatically when occluded. Stop any other wallpaper daemon (`swaybg`, `hyprpaper`, `swww`, `mpvpaper`) before starting it so two background surfaces do not overlap.
 - `--screenshot PATH`: render one frame headlessly with the CPU renderer and exit. Use `--screenshot-size WxH` (default `1920x1080`) and `--bare` to omit widgets.
 - `--bare`: draw only the background animation without widgets (with `--screenshot` or `--preview`).
 - `--no-user-config`: ignore `~/.config/ly-lock/config.ini`.
