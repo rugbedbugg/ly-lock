@@ -22,6 +22,6 @@ pkgbase = ly-lock
 	optdepends = brightnessctl: F5 and F6 brightness keys
 	backup = etc/pam.d/ly-lock
 	source = ly-lock-0.4.1.tar.gz::https://github.com/rugbedbugg/ly-lock/archive/refs/tags/v0.4.1.tar.gz
-	sha256sums = 
+	sha256sums = 91ad62b1597ccb45fc451e317662c3980c287ee372033f1ada0196b81164c06b
 
 pkgname = ly-lock
